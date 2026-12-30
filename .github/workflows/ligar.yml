@@ -1,0 +1,33 @@
+name: ligar-dex
+
+# Disparado pelo botao "Ligar o DEX" do site (Netlify function /api/ligar).
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ligar-dex
+  cancel-in-progress: false
+
+jobs:
+  ligar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Instalar Chromium
+        run: |
+          python -m pip install --quiet playwright
+          python -m playwright install --with-deps chromium
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb
+      - name: Ligar DEX no Colab
+        env:
+          GOOGLE_STATE: ${{ secrets.GOOGLE_STATE }}
+          NOTEBOOK_URL: ${{ vars.NOTEBOOK_URL }}
+          DEX_DURACAO_MIN: "340"
+        run: xvfb-run -a python colab_robot.py
