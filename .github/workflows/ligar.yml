@@ -4,7 +4,8 @@ name: ligar-dex
 on:
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
 
 concurrency:
   group: ligar-dex
