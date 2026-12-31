@@ -1,9 +1,14 @@
 """Robo que liga o DEX no Google Colab sozinho.
 
-Roda no GitHub Actions (Ubuntu, com xvfb). Le a sessao Google do secret
-GOOGLE_STATE (storage_state do Playwright), abre o notebook DEX_Colab.ipynb
-e clica em Runtime > Run all. Depois monitora o hub do site ate o DEX subir
-e mantem a sessao viva enquanto o job durar.
+Modos:
+- ROBO_PERFIL=<pasta>: usa um perfil real do Chrome (ja logado no Google).
+  E o modo que funciona de forma confiavel no PC.
+- senao: le a sessao do secret GOOGLE_STATE (storage_state do Playwright).
+  Atencao: o Google invalida essa sessao pocos minutos depois de exportar.
+
+Abre o notebook DEX_Colab.ipynb e clica em Ambiente de execucao > Executar tudo
+(ou Runtime > Run all). Depois monitora o hub do site ate o DEX subir e mantem
+a sessao viva enquanto durar.
 
 Na queda do DEX ele recarrega o notebook e manda rodar de novo.
 """
@@ -62,14 +67,76 @@ def pagar_estado(ctx):
                            viewport={"width": 1366, "height": 900})
 
 
-def fechar_dialogos(page):
-    for txt in ("Run anyway", "Executar mesmo assim", "OK", "Entendi", "Got it"):
+def clicar_texto(page, txt, timeout=2500):
+    # O Colab usa botoes web-component (<md-filled-button>), nao <button>.
+    for sel in (f"md-filled-button:has-text('{txt}')", f"button:has-text('{txt}')",
+                f"[role=button]:has-text('{txt}')", f"text={txt}"):
         try:
-            b = page.locator(f"button:has-text('{txt}')").first
+            b = page.locator(sel).first
             if b.count() and b.is_visible():
-                b.click(timeout=2000)
+                b.click(timeout=timeout)
+                return sel
         except Exception:
             pass
+    return ""
+
+
+def fechar_dialogos(page):
+    for txt in ("Executar assim mesmo", "Executar mesmo assim", "Run anyway",
+                "OK", "Entendi", "Got it", "Conectar ao Google Drive",
+                "Permitir", "Permitir acesso"):
+        s = clicar_texto(page, txt)
+        if s:
+            log("cliquei: " + txt)
+            return True
+    return False
+
+
+def aceitar_drive(page):
+    """Aceita o consentimento do Google Drive no popup (conta ja logada)."""
+    try:
+        ctx = page.context
+        for p in list(ctx.pages):
+            try:
+                if "accounts.google.com" not in p.url:
+                    continue
+                shots = os.environ.get("ROBO_SHOTS", "").strip()
+                if shots:
+                    try:
+                        p.screenshot(path=str(Path(shots) / f"consent_{int(time.time()) % 100000}.png"))
+                    except Exception:
+                        pass
+                for txt in ("Permitir", "Continuar", "Allow"):
+                    s = clicar_texto(p, txt, 3000)
+                    if s:
+                        log("consentimento Google Drive: " + txt + " | url=" + p.url[:90])
+                        return True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return False
+
+
+def tratar_sessoes(page):
+    """Fecha o aviso 'Sessoes em excesso' encerrando as outras sessoes."""
+    try:
+        corpo = page.locator("body").inner_text()
+    except Exception:
+        return False
+    if "Sessões em excesso" not in corpo:
+        return False
+    log("Sessoes em excesso: limpando...")
+    clicar_texto(page, "Gerenciar sessões", 4000)
+    page.wait_for_timeout(2500)
+    clicar_texto(page, "Encerrar outras sessões", 4000)
+    page.wait_for_timeout(2500)
+    clicar_texto(page, "Encerrar", 4000)
+    page.wait_for_timeout(1500)
+    clicar_texto(page, "OK", 2000)
+    page.wait_for_timeout(1000)
+    clicar_texto(page, "Fechar", 3000)
+    return True
 
 
 def run_all(page):
@@ -84,34 +151,54 @@ def run_all(page):
     fechar_dialogos(page)
 
     feito = False
-    # 1) menu Runtime
-    for sel in ("#runtime-menu-button", "button:has-text('Runtime')", "button:has-text('Ambiente de execução')"):
+    # 1) menu Ambiente de execucao (PT) / Runtime (EN)
+    for sel in ("#runtime-menu-button", "button:has-text('Ambiente de execução')",
+                "button:has-text('Runtime')"):
         try:
             b = page.locator(sel).first
             if b.count() and b.is_visible():
                 b.click(timeout=5000)
                 page.wait_for_timeout(1500)
-                for item in ("#run-all-menu-item", "text=Run all", "text=Executar tudo"):
+                for item in ("#run-all-menu-item", "text=Executar tudo", "text=Run all",
+                             "[role=menuitem]:has-text('Executar tudo')",
+                             "[role=menuitem]:has-text('Run all')"):
                     it = page.locator(item).first
                     if it.count() and it.is_visible():
                         it.click(timeout=5000)
                         feito = True
+                        log("clicou no menu: " + item)
                         break
                 if feito:
                     break
                 page.keyboard.press("Escape")
-        except Exception:
-            pass
+        except Exception as e:
+            log("menu falhou: " + str(e)[:80])
     # 2) atalho de teclado (Ctrl+F9 = Run all)
     if not feito:
         try:
             page.locator("body").click(position={"x": 30, "y": 300})
             page.keyboard.press("Control+F9")
             feito = True
+            log("atalho Ctrl+F9 enviado")
         except Exception as e:
             log("falha no atalho: " + str(e)[:80])
-    page.wait_for_timeout(6000)
-    fechar_dialogos(page)
+    page.wait_for_timeout(3000)
+    rodando = False
+    for _ in range(25):
+        tratar_sessoes(page)
+        fechar_dialogos(page)
+        aceitar_drive(page)
+        try:
+            corpo = page.locator("body").inner_text()
+            if any(k in corpo for k in ("Em execução", "Executando", "Running",
+                                        "Cancelar execução", "Interromper")):
+                rodando = True
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(2000)
+    if not rodando:
+        log("AVISO: clique enviado mas nao vi sinal de execucao (" + ("feito" if feito else "nada clicado") + ")")
     log("Run all enviado" if feito else "NAO consegui clicar em Run all")
 
 
@@ -126,21 +213,59 @@ def abrir_e_rodar(page):
     if "accounts.google.com" in page.url:
         log("LOGIN_GOOGLE_EXPIRADO — a sessao do secret GOOGLE_STATE nao vale mais. Gere de novo.")
         return False
+    try:
+        corpo = page.locator("body").inner_text()
+        if "Fazer login" in corpo or "Sign in" in corpo:
+            log("COLAB DESLOGADO — a sessao Google nao vale mais (Fazer login no topo).")
+            return False
+    except Exception:
+        pass
     log("pagina carregada: " + page.url[:100])
     run_all(page)
+    shots = os.environ.get("ROBO_SHOTS", "").strip()
+    if shots:
+        pasta = Path(shots)
+        pasta.mkdir(parents=True, exist_ok=True)
+        for i in range(4):
+            page.wait_for_timeout(15000)
+            fechar_dialogos(page)
+            aceitar_drive(page)
+            try:
+                page.screenshot(path=str(pasta / f"robo_{i}.png"))
+            except Exception:
+                pass
+            try:
+                corpo = page.locator("body").inner_text()
+                marcas = [k for k in ("Autorizar", "Authorize", "permitir", "Permitir",
+                                      "Executando", "Running", "Erro", "Error", "Fazer login")
+                          if k in corpo]
+                if page.locator("iframe").count():
+                    marcas.append(f"iframes={page.locator('iframe').count()}")
+                log(f"shot {i}: {marcas}")
+            except Exception as e:
+                log(f"shot {i} erro: {str(e)[:80]}")
+        log("screenshots em " + shots)
     return True
 
 
 def main():
     ini = time.time()
+    perfil = os.environ.get("ROBO_PERFIL", "").strip()
+    headless = os.environ.get("ROBO_HEADLESS", "").strip() == "1"
+    args = ["--disable-blink-features=AutomationControlled", "--no-first-run",
+            "--no-default-browser-check", "--disable-dev-shm-usage", "--window-size=1366,900"]
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(
-            headless=False,
-            args=["--disable-blink-features=AutomationControlled", "--no-first-run",
-                  "--no-default-browser-check", "--disable-dev-shm-usage", "--window-size=1366,900"],
-        )
-        ctx = pagar_estado(browser)
-        page = ctx.new_page()
+        if perfil:
+            log("usando perfil do Chrome: " + perfil)
+            ctx = pw.chromium.launch_persistent_context(
+                perfil, headless=headless, channel=os.environ.get("ROBO_CHANNEL", "chrome"),
+                args=args, locale="pt-BR", timezone_id="America/Sao_Paulo",
+                viewport={"width": 1366, "height": 900})
+            browser = None
+        else:
+            browser = pw.chromium.launch(headless=False, args=args)
+            ctx = pagar_estado(browser)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.set_default_timeout(60000)
         # já está no ar? nao precisa clicar em nada
         url, ok = estado_atual()
@@ -148,7 +273,7 @@ def main():
             log("DEX ja esta online em " + url)
         else:
             if not abrir_e_rodar(page):
-                browser.close()
+                ctx.close()
                 sys.exit(2)
 
         online_desde = None
@@ -189,7 +314,7 @@ def main():
                 page = ctx.new_page()
                 abrir_e_rodar(page)
         log("tempo do job acabou; saindo")
-        browser.close()
+        ctx.close()
 
 
 if __name__ == "__main__":
