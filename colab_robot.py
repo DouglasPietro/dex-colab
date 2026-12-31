@@ -53,6 +53,18 @@ def estado_atual():
     return url, vivo(url)
 
 
+def pedido_site():
+    """Horario (ms) do ultimo pedido vindo do site (GET /api/pedido); 0 se nao ha."""
+    try:
+        req = urllib.request.Request(SITE + "/api/pedido",
+                                     headers={"User-Agent": "dex-robo", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            d = json.load(r)
+        return float(d.get("pedido_ts") or 0)
+    except Exception:
+        return 0.0
+
+
 def pagar_estado(ctx):
     st = os.environ.get("GOOGLE_STATE", "")
     tmp = Path(tempfile.mkdtemp(prefix="dex_google_")) / "state.json"
@@ -334,73 +346,136 @@ def abrir_e_rodar(page):
     return True
 
 
+def _abrir_contexto(pw, perfil, headless, args):
+    if perfil:
+        ctx = pw.chromium.launch_persistent_context(
+            perfil, headless=headless, channel=os.environ.get("ROBO_CHANNEL", "chrome"),
+            args=args, locale="pt-BR", timezone_id="America/Sao_Paulo",
+            viewport={"width": 1366, "height": 900})
+        return ctx, None
+    browser = pw.chromium.launch(headless=False, args=args)
+    return pagar_estado(browser), browser
+
+
 def main():
+    """Fica de guarda e liga o Colab quando o site pede (ROBO_SEMPRE=1) ou por tempo limitado.
+
+    Modo escuta (sempre): consulta GET /api/pedido (o site grava um pedido quando o
+    usuario abre o site/app e o DEX esta desligado) e liga o Colab sozinho.
+    Modo normal: liga na hora e monitora por DEX_DURACAO_MIN minutos.
+    """
     ini = time.time()
     perfil = os.environ.get("ROBO_PERFIL", "").strip()
     headless = os.environ.get("ROBO_HEADLESS", "").strip() == "1"
+    sempre = os.environ.get("ROBO_SEMPRE", "").strip() == "1" or DURACAO_MAX <= 0
     args = ["--disable-blink-features=AutomationControlled", "--no-first-run",
             "--no-default-browser-check", "--disable-dev-shm-usage", "--window-size=1366,900"]
+    log("modo: " + ("escuta do site (sempre)" if sempre else ("temporario (%d min)" % (DURACAO_MAX // 60))))
     with sync_playwright() as pw:
-        if perfil:
-            log("usando perfil do Chrome: " + perfil)
-            ctx = pw.chromium.launch_persistent_context(
-                perfil, headless=headless, channel=os.environ.get("ROBO_CHANNEL", "chrome"),
-                args=args, locale="pt-BR", timezone_id="America/Sao_Paulo",
-                viewport={"width": 1366, "height": 900})
-            browser = None
-        else:
-            browser = pw.chromium.launch(headless=False, args=args)
-            ctx = pagar_estado(browser)
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.set_default_timeout(60000)
-        # já está no ar? nao precisa clicar em nada
+        ctx = browser = page = None
+        estado = {"page": None, "ctx": None, "browser": None}
+
+        def abrir_navegador():
+            log("abrindo o Chrome do robo" + ((" (perfil: " + perfil + ")") if perfil else ""))
+            c, b = _abrir_contexto(pw, perfil, headless, args)
+            p = c.pages[0] if c.pages else c.new_page()
+            p.set_default_timeout(60000)
+            estado["ctx"], estado["browser"], estado["page"] = c, b, p
+            return p
+
+        def navegador_vivo():
+            p = estado["page"]
+            try:
+                if p is not None and not p.is_closed():
+                    _ = estado["ctx"].pages  # se o Chrome fechou, isso estoura
+                    return True
+            except Exception:
+                pass
+            return False
+
+        def garantir_navegador():
+            if navegador_vivo():
+                return estado["page"]
+            log("o Chrome do robo foi fechado; reabrindo")
+            for velho in (estado["page"], estado["ctx"]):
+                try:
+                    if velho is not None:
+                        velho.close()
+                except Exception:
+                    pass
+            try:
+                if estado["browser"] is not None:
+                    estado["browser"].close()
+            except Exception:
+                pass
+            return abrir_navegador()
+
+        page = abrir_navegador()
         url, ok = estado_atual()
         if ok:
             log("DEX ja esta online em " + url)
-        else:
-            if not abrir_e_rodar(page):
-                ctx.close()
-                sys.exit(2)
 
-        online_desde = None
+        online_desde = time.time() if ok else None
         falhas = 0
-        ultimo_run = time.time()
-        while time.time() - ini < DURACAO_MAX:
-            time.sleep(30)
-            url, ok = estado_atual()
-            if ok:
-                if online_desde is None:
-                    online_desde = time.time()
-                    log("DEX ONLINE em " + url)
+        ultimo_run = ini
+        ultimo_pedido = 0.0
+        poll = 5 if sempre else 30
+        # no modo escuta o site reenvia o pedido a cada ~45s enquanto espera; so
+        # tenta de novo (nova tentativa) depois de 4 min sem o DEX subir
+        intervalo_retry = 240 if sempre else ESPERA_INICIAL
+
+        def tentar_ligar(motivo):
+            nonlocal ultimo_run
+            ultimo_run = time.time()
+            log(motivo)
+            try:
+                p = garantir_navegador()
+                abrir_e_rodar(p)
+            except Exception as exc:  # noqa: BLE001
+                log("falha ao abrir o Colab: " + repr(exc)[:140])
+
+        if not ok and not sempre:
+            tentar_ligar("DEX desligado no inicio; abrindo o notebook")
+
+        while sempre or (time.time() - ini < DURACAO_MAX):
+            try:
+                url, ok = estado_atual()
+                if ok:
+                    if online_desde is None:
+                        online_desde = time.time()
+                        log("DEX ONLINE em " + url)
+                    falhas = 0
+                elif online_desde is not None:
+                    falhas += 1
+                    log(f"hub fora do ar ({falhas}/3)")
+                    if falhas >= 3:
+                        online_desde = None
+                        falhas = 0
+                        log("DEX caiu (tunel/link fora do ar)")
+                        if not sempre:
+                            tentar_ligar("reabrindo o notebook e rodando de novo")
+                elif sempre:
+                    ts = pedido_site()
+                    idade = (time.time() * 1000 - ts) / 1000.0
+                    if ts > ultimo_pedido and 0 <= idade <= 900:
+                        if time.time() - ultimo_run > intervalo_retry:
+                            ultimo_pedido = ts
+                            tentar_ligar("pedido do site recebido (ha %.0fs); ligando o DEX no Colab" % idade)
+                else:
+                    # modo temporario: ainda subindo; tenta de novo depois de ESPERA_INICIAL
+                    if time.time() - ultimo_run > ESPERA_INICIAL:
+                        tentar_ligar("nao subiu a tempo; abrindo o notebook de novo")
+                time.sleep(poll)
+            except Exception as exc:  # noqa: BLE001
+                log("erro no laco do robo: " + repr(exc)[:140])
                 falhas = 0
-                continue
-            if online_desde is None:
-                # ainda subindo: espera ate ESPERA_INICIAL, depois tenta de novo
-                if time.time() - max(ultimo_run, ini) > ESPERA_INICIAL:
-                    log("nao subiu a tempo; abrindo o notebook de novo")
-                    ultimo_run = time.time()
-                    try:
-                        page.close()
-                    except Exception:
-                        pass
-                    page = ctx.new_page()
-                    abrir_e_rodar(page)
-                continue
-            falhas += 1
-            log(f"hub fora do ar ({falhas}/3)")
-            if falhas >= 3:
-                log("DEX caiu; reabrindo o notebook e rodando de novo")
-                online_desde = None
-                falhas = 0
-                ultimo_run = time.time()
-                try:
-                    page.close()
-                except Exception:
-                    pass
-                page = ctx.new_page()
-                abrir_e_rodar(page)
+                time.sleep(10)
         log("tempo do job acabou; saindo")
-        ctx.close()
+        try:
+            if estado["ctx"] is not None:
+                estado["ctx"].close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
