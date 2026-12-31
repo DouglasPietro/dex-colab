@@ -132,40 +132,45 @@ def sem_backend(page):
     return False
 
 
+def _visivel(page, txt):
+    """True se algum botao/texto com txt esta visivel (inclui shadow DOM)."""
+    for sel in (f"md-filled-button:has-text('{txt}')", f"md-text-button:has-text('{txt}')",
+                f"button:has-text('{txt}')", f"[role=button]:has-text('{txt}')", f"text={txt}"):
+        try:
+            b = page.locator(sel).first
+            if b.count() and b.is_visible():
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def tratar_sessoes(page):
-    """Fecha o aviso 'Sessoes em excesso' encerrando as outras sessoes."""
-    try:
-        corpo = page.locator("body").inner_text()
-    except Exception:
-        return False
-    if "Sessões em excesso" not in corpo:
+    """Fecha o aviso 'Sessoes em excesso' encerrando as outras sessoes.
+
+    O dialogo do Colab vive em shadow DOM: body.inner_text nao enxerga, entao
+    detecta pelo proprio botao 'Gerenciar sessoes' visivel.
+    """
+    if not _visivel(page, "Gerenciar sessões"):
         return False
     log("Sessoes em excesso: limpando...")
     clicar_texto(page, "Gerenciar sessões", 4000)
     page.wait_for_timeout(2500)
     clicar_texto(page, "Encerrar outras sessões", 4000)
     page.wait_for_timeout(2500)
-    clicar_texto(page, "Encerrar", 4000)
-    page.wait_for_timeout(1500)
-    clicar_texto(page, "OK", 2000)
-    page.wait_for_timeout(1000)
+    # confirmacao (se aparecer) e fechar o painel de sessoes
+    for txt in ("Encerrar", "Confirmar", "Sim", "OK"):
+        if _visivel(page, txt):
+            clicar_texto(page, txt, 3000)
+            page.wait_for_timeout(1200)
     clicar_texto(page, "Fechar", 3000)
+    page.wait_for_timeout(1500)
     return True
 
 
-def run_all(page):
-    """Clica em Runtime > Run all; usa atalho se o menu nao aparecer."""
-    page.bring_to_front()
-    # espera o editor do Colab carregar
-    try:
-        page.wait_for_selector("colab-run-button, #runtime-menu-button, .notebook-content, #top-toolbar", timeout=90000)
-    except Exception:
-        log("editor do Colab nao apareceu; tentando mesmo assim")
-    page.wait_for_timeout(4000)
-    fechar_dialogos(page)
-
+def _enviar_run_all(page):
+    """Abre o menu Ambiente de execucao e clica em Executar tudo."""
     feito = False
-    # 1) menu Ambiente de execucao (PT) / Runtime (EN)
     for sel in ("#runtime-menu-button", "button:has-text('Ambiente de execução')",
                 "button:has-text('Runtime')"):
         try:
@@ -187,7 +192,7 @@ def run_all(page):
                 page.keyboard.press("Escape")
         except Exception as e:
             log("menu falhou: " + str(e)[:80])
-    # 2) atalho de teclado (Ctrl+F9 = Run all)
+    # atalho de teclado (Ctrl+F9 = Run all) se o menu nao aparecer
     if not feito:
         try:
             page.locator("body").click(position={"x": 30, "y": 300})
@@ -196,6 +201,20 @@ def run_all(page):
             log("atalho Ctrl+F9 enviado")
         except Exception as e:
             log("falha no atalho: " + str(e)[:80])
+    return feito
+
+
+def run_all(page):
+    """Clica em Runtime > Run all; usa atalho se o menu nao aparecer."""
+    page.bring_to_front()
+    # espera o editor do Colab carregar
+    try:
+        page.wait_for_selector("colab-run-button, #runtime-menu-button, .notebook-content, #top-toolbar", timeout=90000)
+    except Exception:
+        log("editor do Colab nao apareceu; tentando mesmo assim")
+    page.wait_for_timeout(4000)
+    fechar_dialogos(page)
+    feito = _enviar_run_all(page)
     page.wait_for_timeout(3000)
     rodando = False
     for _ in range(25):
@@ -203,7 +222,11 @@ def run_all(page):
             log("SEM BACK-END no Colab agora (sem maquina livre); tento de novo depois")
             clicar_texto(page, "OK")
             return
-        tratar_sessoes(page)
+        if tratar_sessoes(page):
+            # sessoes limpas: o notebook desconectou, manda rodar de novo
+            fechar_dialogos(page)
+            feito = _enviar_run_all(page) or feito
+            page.wait_for_timeout(3000)
         fechar_dialogos(page)
         aceitar_drive(page)
         try:
@@ -218,6 +241,50 @@ def run_all(page):
     if not rodando:
         log("AVISO: clique enviado mas nao vi sinal de execucao (" + ("feito" if feito else "nada clicado") + ")")
     log("Run all enviado" if feito else "NAO consegui clicar em Run all")
+
+
+def _senha_env():
+    """Senha do env.enc: env DEX_ENV_PASS ou arquivo env_pass.txt ao lado do robo."""
+    s = os.environ.get("DEX_ENV_PASS", "").strip()
+    if not s:
+        p = Path(__file__).with_name("env_pass.txt")
+        if p.exists():
+            s = p.read_text(encoding="utf-8").strip()
+    return s
+
+
+def rodar_pelo_terminal(page):
+    """Contorno do erro do Colab: sobe o DEX pelo Terminal (nao usa a celula/kernel).
+
+    O Terminal roda na VM mesmo quando a celula trava em '0s' ou aparece
+    'Nao foi possivel atribuir um back-end'. O comando baixa o boot_dex.py,
+    que decifra o env.enc e inicia o servidor.
+    """
+    senha = _senha_env()
+    if not senha:
+        log("sem senha do env.enc (DEX_ENV_PASS/env_pass.txt); pulando terminal")
+        return False
+    fechar_dialogos(page)
+    try:
+        page.mouse.click(170, 881)  # aba Terminal na barra de baixo
+    except Exception:
+        pass
+    page.wait_for_timeout(3000)
+    cmd = ("curl -sL https://raw.githubusercontent.com/DouglasPietro/dex-colab/main/boot_dex.py -o /content/boot.py"
+           " && python3 /content/boot.py " + senha)
+    try:
+        page.mouse.click(1000, 220)  # dentro do painel do Terminal (lado direito)
+        page.wait_for_timeout(800)
+        page.keyboard.type(cmd)
+        page.wait_for_timeout(400)
+        page.keyboard.press("Enter")
+        page.wait_for_timeout(800)
+        page.keyboard.press("Enter")
+        log("comando do Terminal enviado (boot_dex.py)")
+        return True
+    except Exception as e:
+        log("falha ao digitar no Terminal: " + str(e)[:100])
+        return False
 
 
 def abrir_e_rodar(page):
@@ -239,7 +306,8 @@ def abrir_e_rodar(page):
     except Exception:
         pass
     log("pagina carregada: " + page.url[:100])
-    run_all(page)
+    if not rodar_pelo_terminal(page):
+        run_all(page)
     shots = os.environ.get("ROBO_SHOTS", "").strip()
     if shots:
         pasta = Path(shots)
