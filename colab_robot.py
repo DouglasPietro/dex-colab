@@ -118,6 +118,20 @@ def aceitar_drive(page):
     return False
 
 
+def sem_backend(page):
+    """Dialogo 'Nao foi possivel atribuir um back-end' (Colab sem maquina livre)."""
+    for sel in ("md-dialog:has-text('back-ends disponíveis')",
+                "text=Não foi possível atribuir um back-end",
+                "text=No backend available"):
+        try:
+            b = page.locator(sel).first
+            if b.count() and b.is_visible():
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def tratar_sessoes(page):
     """Fecha o aviso 'Sessoes em excesso' encerrando as outras sessoes."""
     try:
@@ -185,6 +199,10 @@ def run_all(page):
     page.wait_for_timeout(3000)
     rodando = False
     for _ in range(25):
+        if sem_backend(page):
+            log("SEM BACK-END no Colab agora (sem maquina livre); tento de novo depois")
+            clicar_texto(page, "OK")
+            return
         tratar_sessoes(page)
         fechar_dialogos(page)
         aceitar_drive(page)
