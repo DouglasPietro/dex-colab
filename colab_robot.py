@@ -281,16 +281,17 @@ def rodar_pelo_terminal(page):
         page.mouse.click(170, 881)  # aba Terminal na barra de baixo
     except Exception:
         pass
-    page.wait_for_timeout(3000)
+    # o painel demora a conectar no shell (VM nova leva ~20s); espera antes de digitar
+    page.wait_for_timeout(20000)
     cmd = ("curl -sL https://raw.githubusercontent.com/DouglasPietro/dex-colab/main/boot_dex.py -o /content/boot.py"
            " && python3 /content/boot.py " + senha)
     try:
-        page.mouse.click(1000, 220)  # dentro do painel do Terminal (lado direito)
-        page.wait_for_timeout(800)
-        page.keyboard.type(cmd)
-        page.wait_for_timeout(400)
+        page.mouse.click(920, 170)  # no prompt do Terminal (lado direito)
+        page.wait_for_timeout(700)
+        page.keyboard.type(cmd, delay=6)
+        page.wait_for_timeout(500)
         page.keyboard.press("Enter")
-        page.wait_for_timeout(800)
+        page.wait_for_timeout(900)
         page.keyboard.press("Enter")
         log("comando do Terminal enviado (boot_dex.py)")
         return True
@@ -423,6 +424,9 @@ def main():
         # no modo escuta o site reenvia o pedido a cada ~45s enquanto espera; so
         # tenta de novo (nova tentativa) depois de 4 min sem o DEX subir
         intervalo_retry = 240 if sempre else ESPERA_INICIAL
+        if sempre:
+            # o primeiro pedido do site e atendido na hora; so o retry tem espera
+            ultimo_run = ini - intervalo_retry
 
         def tentar_ligar(motivo):
             nonlocal ultimo_run
